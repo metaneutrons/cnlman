@@ -78,12 +78,16 @@ fn cnlman(args: &[&str], stdin: &str, service: Option<&str>) -> (i32, String, St
         command.env("CNLMAN_DLC_SERVICE", url);
     }
     let mut child = command.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    // A command that refuses its arguments exits before it reads stdin, so
+    // the write can meet a closed pipe. That is the case under test there,
+    // not a failure of the helper.
+    match pipe.write_all(stdin.as_bytes()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("cannot write to stdin: {e}"),
+    }
+    drop(pipe);
     let out = child.wait_with_output().unwrap();
     (
         out.status.code().unwrap(),
