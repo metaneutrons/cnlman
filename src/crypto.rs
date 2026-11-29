@@ -24,7 +24,7 @@ const KEY_LEN: usize = 16;
 
 /// Standard alphabet that tolerates missing `=` padding, which some
 /// senders strip.
-const LENIENT: GeneralPurpose = GeneralPurpose::new(
+pub(crate) const LENIENT: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );

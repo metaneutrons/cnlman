@@ -10,7 +10,7 @@
 //! | `GET /`, `GET /flash` | `JDownloader` |
 //! | `POST /flash/addcrypted2` | decrypts `jk` + `crypted` |
 //! | `POST /flash/add` | plain links in `urls` |
-//! | `POST /flash/addcrypted` | DLC, answered with 501 |
+//! | `POST /flash/addcrypted` | DLC container in `crypted`, key looked up at the DLC service |
 //! | `OPTIONS *` | CORS preflight |
 
 use std::collections::HashMap;
@@ -22,6 +22,7 @@ use anyhow::{Context as _, Result, bail};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::crypto;
+use crate::dlc::Service;
 use crate::package::{Origin, Package, non_empty};
 
 /// Largest request body accepted; a real package is a few kilobytes.
@@ -44,12 +45,14 @@ pub enum Stop {
 /// A bound Click'n'Load listener.
 pub struct Listener {
     server: Server,
+    dlc: Option<Service>,
 }
 
 impl std::fmt::Debug for Listener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Listener")
             .field("addr", &self.server.server_addr())
+            .field("dlc", &self.dlc.is_some())
             .finish()
     }
 }
@@ -77,7 +80,15 @@ impl Listener {
                 "cannot listen on {addr}: {e} (is JDownloader, pyLoad or Swinkl running?)"
             )
         })?;
-        Ok(Self { server })
+        Ok(Self { server, dlc: None })
+    }
+
+    /// Enables DLC containers (`POST /flash/addcrypted`), whose key is looked up
+    /// at `service`. Without it the endpoint answers 501.
+    #[must_use]
+    pub fn with_dlc(mut self, service: Service) -> Self {
+        self.dlc = Some(service);
+        self
     }
 
     /// The address actually bound, useful with port 0.
@@ -129,7 +140,7 @@ impl Listener {
                 }
                 None => self.server.recv().context("receiving request")?,
             };
-            if let Some(package) = handle(request) {
+            for package in handle(request, self.dlc.as_ref()) {
                 received += 1;
                 on_package(package)?;
             }
@@ -137,36 +148,88 @@ impl Listener {
     }
 }
 
-/// Answers one request; returns the package it carried, if any.
-fn handle(mut request: Request) -> Option<Package> {
+/// Answers one request; returns the packages it carried (a DLC container can
+/// hold several).
+fn handle(mut request: Request, dlc: Option<&Service>) -> Vec<Package> {
     let path = request.url().split('?').next().unwrap_or("").to_owned();
     let method = request.method().clone();
     eprintln!("cnlman: {method} {path}");
-    let (response, package) = match (&method, path.as_str()) {
-        (Method::Options, _) => (text(200, ""), None),
-        (Method::Get, "/jdcheck.js") => (typed(200, JDCHECK, "text/javascript"), None),
-        (Method::Get, "/crossdomain.xml") => (typed(200, CROSSDOMAIN, "text/xml"), None),
-        (Method::Get, "/" | "/flash" | "/flash/") => (text(200, "JDownloader\r\n"), None),
+    let (response, packages) = match (&method, path.as_str()) {
+        (Method::Options, _) => (text(200, ""), Vec::new()),
+        (Method::Get, "/jdcheck.js") => (typed(200, JDCHECK, "text/javascript"), Vec::new()),
+        (Method::Get, "/crossdomain.xml") => (typed(200, CROSSDOMAIN, "text/xml"), Vec::new()),
+        (Method::Get, "/" | "/flash" | "/flash/") => (text(200, "JDownloader\r\n"), Vec::new()),
         (Method::Post, "/flash/addcrypted2" | "/flash/add") => {
             let referer = header(&request, "Referer");
             match read_form(&mut request).and_then(|form| decode(&path, form, referer)) {
                 Ok(package) => {
                     eprintln!("cnlman: received {} link(s)", package.links.len());
-                    (text(200, "success\r\n"), Some(package))
+                    (text(200, "success\r\n"), vec![package])
                 }
                 Err(e) => {
                     eprintln!("cnlman: rejected: {e:#}");
-                    (text(400, &format!("failed {e}\r\n")), None)
+                    (text(400, &format!("failed {e}\r\n")), Vec::new())
                 }
             }
         }
-        (Method::Post, "/flash/addcrypted") => (text(501, "failed DLC is not supported\r\n"), None),
-        _ => (text(404, "not found\r\n"), None),
+        (Method::Post, "/flash/addcrypted") => dlc.map_or_else(
+            || (text(501, "failed DLC is not enabled\r\n"), Vec::new()),
+            |service| addcrypted(&mut request, service),
+        ),
+        _ => (text(404, "not found\r\n"), Vec::new()),
     };
     if let Err(e) = request.respond(response) {
         eprintln!("cnlman: cannot answer {path}: {e}");
     }
-    package
+    packages
+}
+
+/// Answers a `/flash/addcrypted` post: unlocks the container and returns its
+/// packages.
+fn addcrypted(
+    request: &mut Request,
+    service: &Service,
+) -> (Response<std::io::Cursor<Vec<u8>>>, Vec<Package>) {
+    let referer = header(request, "Referer");
+    match read_form(request).and_then(|form| decode_dlc(form, referer, service)) {
+        Ok(packages) => {
+            eprintln!("cnlman: received {} DLC package(s)", packages.len());
+            (text(200, "success\r\n"), packages)
+        }
+        Err(e) => {
+            eprintln!("cnlman: rejected: {e:#}");
+            (text(400, &format!("failed {e}\r\n")), Vec::new())
+        }
+    }
+}
+
+/// Decodes the DLC container of a `/flash/addcrypted` post into packages.
+fn decode_dlc(
+    mut form: HashMap<String, String>,
+    referer: Option<String>,
+    service: &Service,
+) -> Result<Vec<Package>> {
+    let container = form
+        .remove("crypted")
+        .filter(|v| !v.is_empty())
+        .context("missing crypted (an empty value usually means the browser blocked the post)")?;
+    let passwords = non_empty(form.remove("passwords"));
+    let source = non_empty(form.remove("source")).or(referer);
+    eprintln!(
+        "cnlman: asking {} to unlock the container key",
+        service.host()
+    );
+    let packages = service.decrypt(&container)?;
+    Ok(packages
+        .into_iter()
+        .map(|p| Package {
+            origin: Origin::Addcrypted,
+            name: p.name,
+            passwords: passwords.clone(),
+            source: source.clone(),
+            links: p.links,
+        })
+        .collect())
 }
 
 fn decode(

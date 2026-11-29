@@ -10,12 +10,16 @@ pub enum Origin {
     Addcrypted2,
     /// `POST /flash/add` with plain links on the listener.
     Add,
+    /// `POST /flash/addcrypted` on the listener: a DLC container.
+    Addcrypted,
     /// A `CNLPOP(...)` call found in page HTML.
     Cnlpop,
     /// Hidden `jk` / `crypted` form inputs found in page HTML.
     Form,
     /// `cnlman decrypt` with values given on the command line.
     Manual,
+    /// `cnlman dlc` reading a DLC container file.
+    Dlc,
 }
 
 /// A decoded Click'n'Load package.
