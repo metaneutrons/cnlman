@@ -3,6 +3,7 @@
 //! and agents: JSON on stdout, diagnostics on stderr.
 
 pub mod crypto;
+pub mod dlc;
 pub mod html;
 pub mod package;
 pub mod pyload;

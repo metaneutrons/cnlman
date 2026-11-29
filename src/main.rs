@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
+use cnlman::dlc;
 use cnlman::package::{Origin, Package, non_empty};
 use cnlman::pyload::{Destination, PyLoad};
 use cnlman::server::{Listener, Stop};
@@ -37,6 +38,8 @@ enum Command {
     Extract(ExtractArgs),
     /// Decrypt a single jk/crypted pair.
     Decrypt(DecryptArgs),
+    /// Decrypt a DLC container file (the key is looked up at the DLC service).
+    Dlc(DlcArgs),
     /// Send links to pyLoad, one per line from a file or stdin.
     Push(PushArgs),
 }
@@ -58,6 +61,8 @@ struct ListenArgs {
     /// Give up after this many seconds (exit code 2 if nothing arrived).
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
+    #[command(flatten)]
+    dlc: DlcServiceArgs,
     #[command(flatten)]
     output: OutputArgs,
     #[command(flatten)]
@@ -89,6 +94,40 @@ struct DecryptArgs {
     output: OutputArgs,
     #[command(flatten)]
     pyload: PyLoadArgs,
+}
+
+#[derive(Debug, Args)]
+struct DlcArgs {
+    /// DLC file to read; `-` or nothing reads stdin.
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    service: DlcServiceArgs,
+    #[command(flatten)]
+    output: OutputArgs,
+    #[command(flatten)]
+    pyload: PyLoadArgs,
+}
+
+#[derive(Debug, Args)]
+struct DlcServiceArgs {
+    /// Service that unlocks the container key. The 88-character key at the end
+    /// of the container is sent there, the links are not.
+    #[arg(
+        long = "dlc-service",
+        env = "CNLMAN_DLC_SERVICE",
+        value_name = "URL",
+        default_value = dlc::DEFAULT_SERVICE
+    )]
+    dlc_url: String,
+    /// Allow sending the container key over plain HTTP to a non-local host.
+    #[arg(long = "dlc-insecure")]
+    dlc_insecure: bool,
+}
+
+impl DlcServiceArgs {
+    fn service(&self) -> Result<dlc::Service> {
+        Ok(dlc::Service::new(&self.dlc_url, self.dlc_insecure)?)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -233,7 +272,7 @@ fn listen(args: &ListenArgs) -> Result<ExitCode> {
     } else {
         args.count.map(|n| n as usize)
     };
-    let listener = Listener::bind(args.bind, args.allow_remote)?;
+    let listener = Listener::bind(args.bind, args.allow_remote)?.with_dlc(args.dlc.service()?);
     eprintln!("cnlman: listening on http://{}", listener.local_addr());
     let mut received = 0usize;
     let stop = listener.run(limit, args.timeout.map(Duration::from_secs), |package| {
@@ -280,6 +319,27 @@ fn decrypt(args: &DecryptArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn dlc(args: &DlcArgs) -> Result<ExitCode> {
+    let pyload = args.pyload.client()?;
+    let service = args.service.service()?;
+    let container = read_input(args.file.as_ref())?;
+    eprintln!(
+        "cnlman: asking {} to unlock the container key",
+        service.host()
+    );
+    for package in service.decrypt(&container)? {
+        let package = Package {
+            origin: Origin::Dlc,
+            name: non_empty(package.name),
+            passwords: None,
+            source: None,
+            links: package.links,
+        };
+        emit(&package, args.output.format, pyload.as_ref())?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn push(args: &PushArgs) -> Result<ExitCode> {
     let client = args.connection.client()?;
     let links = crypto::split_links(&read_input(args.file.as_ref())?);
@@ -300,6 +360,7 @@ fn main() -> ExitCode {
         Command::Listen(args) => listen(args),
         Command::Extract(args) => extract(args),
         Command::Decrypt(args) => decrypt(args),
+        Command::Dlc(args) => dlc(args),
         Command::Push(args) => push(args),
     };
     result.unwrap_or_else(|e| {

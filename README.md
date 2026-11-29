@@ -67,7 +67,7 @@ Both print one line per package:
 
 | Field | Meaning |
 | --- | --- |
-| `origin` | `addcrypted2` or `add` (listener), `cnlpop` or `form` (extract), `manual` (decrypt) |
+| `origin` | `addcrypted2`, `add` or `addcrypted` (listener), `cnlpop` or `form` (extract), `manual` (decrypt), `dlc` (dlc) |
 | `name` | package name sent by the page, if any |
 | `passwords` | archive passwords sent by the page, if any |
 | `source` | the page the package came from, if known |
@@ -83,10 +83,37 @@ Both print one line per package:
 | `cnlman listen` | serve `127.0.0.1:9666` (`--bind`, `CNLMAN_BIND`); `--once`, `--count N`, `--timeout SECONDS` |
 | `cnlman extract [FILE]` | decode payloads in saved HTML; stdin when no file or `-` |
 | `cnlman decrypt --jk … --crypted …` | decrypt one pair; `--crypted -` reads stdin |
+| `cnlman dlc [FILE]` | decrypt a DLC container; stdin when no file or `-` |
 | `cnlman push --name NAME [FILE]` | add links (one per line) to pyLoad |
 
-The listener answers `/jdcheck.js`, `/crossdomain.xml`, `/flash/addcrypted2`
-and `/flash/add`. DLC containers (`/flash/addcrypted`) are not supported.
+The listener answers `/jdcheck.js`, `/crossdomain.xml`, `/flash/addcrypted2`,
+`/flash/add` and `/flash/addcrypted` (DLC containers, see below).
+
+## DLC containers
+
+A DLC file is the container format of JDownloader. Its payload can only be
+unlocked with the help of a web service: the 88 characters at the end of the
+file, the container key, go to JDownloader's service, which answers with the
+session key. cnlman uses the same service, over HTTPS:
+
+```bash
+cnlman dlc package.dlc
+curl -s … | cnlman dlc --format links
+```
+
+This is the one place where cnlman talks to a third party. Only the container
+key is sent, the links stay on your machine, and every use prints
+`asking service.jdownloader.org to unlock the container key` on stderr. `listen`
+does the same for a container that a page posts to `/flash/addcrypted`.
+
+| Option | Meaning |
+| --- | --- |
+| `--dlc-service URL` | key service (`CNLMAN_DLC_SERVICE`), default `https://service.jdownloader.org/dlcrypt/service.php` |
+| `--dlc-insecure` | allow plain HTTP to a host that is not on the local network |
+
+The key is only sent over HTTPS or to a host on the local network. A container
+holds one or more packages, each is printed as its own line. Without access to
+the service (offline, blocked) DLC containers cannot be read.
 
 ## pyLoad
 
@@ -128,7 +155,8 @@ instead of the queue.
 Click'n'Load lets any page open in the browser post to the listener. cnlman
 therefore binds to loopback only, refuses other addresses without
 `--allow-remote`, and is meant to run briefly (`--once`, `--timeout`) rather
-than as a permanent service.
+than as a permanent service. A DLC container makes the listener contact the key
+service (see above), which is the only outgoing connection besides pyLoad.
 
 ## License
 
