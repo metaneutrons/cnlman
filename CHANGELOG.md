@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/metaneutrons/cnlman/compare/v0.3.0...v0.3.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **deps:** bump tiny_http to 0.12.2 for two security advisories ([#32](https://github.com/metaneutrons/cnlman/issues/32)) ([1086f53](https://github.com/metaneutrons/cnlman/commit/1086f536f543233df95587219425921cf2277809))
+
 ## [0.3.0](https://github.com/metaneutrons/cnlman/compare/v0.2.0...v0.3.0) (2026-11-29)
 
 
