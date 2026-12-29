@@ -20,7 +20,12 @@ name: Release
 #   8 publish-homebrew   stable tags only: tap pull request, tap
 #                qualification, merge, byte-for-byte read-back
 #   9 promote    stable tags only: the unchanged prerelease becomes latest
-# There is no downstream consumer, so stage 10 does not exist.
+#
+# With the repository variable HOMEBREW_PUBLISHER=release-hub, stage 8 is
+# skipped and the tap credential stays unused. Instead:
+#  10 request-homebrew   stable tags only, after promote: asks
+#                metaneutrons/release-hub to publish the formula and waits
+#                until the tap carries it. The release is public by then.
 
 on:
   workflow_dispatch:
@@ -504,7 +509,9 @@ jobs:
   preflight:
     name: The tap App reaches exactly the tap
     needs: [metadata]
-    if: needs.metadata.outputs.is_prerelease == 'false'
+    if: >-
+      needs.metadata.outputs.is_prerelease == 'false'
+      && vars.HOMEBREW_PUBLISHER != 'release-hub'
     runs-on: ubuntu-24.04
     environment: release
     env:
@@ -557,9 +564,41 @@ jobs:
             exit 1
           fi
 
+  # The same proof for the other way: nothing public happens before the
+  # credential is proven to start workflows in exactly the release hub.
+  preflight-hub:
+    name: The dispatch App reaches exactly the release hub
+    needs: [metadata]
+    if: >-
+      needs.metadata.outputs.is_prerelease == 'false'
+      && vars.HOMEBREW_PUBLISHER == 'release-hub'
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: hub-token
+        with:
+          client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
+          owner: metaneutrons
+          repositories: release-hub
+          permission-actions: write
+      - name: Reach and workflow
+        env:
+          GH_TOKEN: ${{ steps.hub-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          reached=$(gh api installation/repositories --jq '[.repositories[].full_name] | sort | join(",")')
+          if [[ "$reached" != metaneutrons/release-hub ]]; then
+            echo "::error::the token reaches '$reached' instead of exactly metaneutrons/release-hub"
+            exit 1
+          fi
+          state=$(gh api repos/metaneutrons/release-hub/actions/workflows/publish-homebrew.yml --jq .state)
+          [[ "$state" == active ]] || { echo "::error::publish-homebrew.yml is '$state'"; exit 1; }
+
   stage:
     name: Stage and read back the prerelease
-    needs: [metadata, candidate, channel-qualify, preflight]
+    needs: [metadata, candidate, channel-qualify, preflight, preflight-hub]
     if: >-
       !cancelled()
       && needs.metadata.result == 'success'
@@ -567,9 +606,10 @@ jobs:
       && needs.channel-qualify.result == 'success'
       && (
         (needs.metadata.outputs.is_prerelease == 'true'
-          && needs.preflight.result == 'skipped')
+          && needs.preflight.result == 'skipped'
+          && needs.preflight-hub.result == 'skipped')
         || (needs.metadata.outputs.is_prerelease == 'false'
-          && needs.preflight.result == 'success')
+          && needs[vars.HOMEBREW_PUBLISHER == 'release-hub' && 'preflight-hub' || 'preflight'].result == 'success')
       )
     runs-on: ubuntu-24.04
     # The environment admits only main and v* tags; no secret is read here.
@@ -647,7 +687,11 @@ jobs:
   publish-homebrew:
     name: Publish the formula to the tap and read it back
     needs: [metadata, stage]
-    if: needs.metadata.outputs.is_prerelease == 'false'
+    if: >-
+      !cancelled()
+      && needs.stage.result == 'success'
+      && needs.metadata.outputs.is_prerelease == 'false'
+      && vars.HOMEBREW_PUBLISHER != 'release-hub'
     runs-on: ubuntu-24.04
     environment: release
     # The tap qualification takes about ten minutes; the waits below are
@@ -836,7 +880,11 @@ jobs:
   promote:
     name: Promote the unchanged prerelease to latest
     needs: [metadata, stage, publish-homebrew]
-    if: needs.metadata.outputs.is_prerelease == 'false'
+    if: >-
+      !cancelled()
+      && needs.stage.result == 'success'
+      && needs.metadata.outputs.is_prerelease == 'false'
+      && needs.publish-homebrew.result == (vars.HOMEBREW_PUBLISHER == 'release-hub' && 'skipped' || 'success')
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -865,3 +913,56 @@ jobs:
             echo "::error::latest is $latest, expected $TAG"
             exit 1
           fi
+
+  # Stage 10, only with HOMEBREW_PUBLISHER=release-hub. The release is public
+  # and stays public if this fails; the tap then keeps the previous version.
+  # To repeat it, re-run this job or start publish-homebrew.yml in the hub.
+  request-homebrew:
+    name: Ask the release hub for the formula and wait for the tap
+    needs: [metadata, promote]
+    if: >-
+      !cancelled()
+      && needs.promote.result == 'success'
+      && vars.HOMEBREW_PUBLISHER == 'release-hub'
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.metadata.outputs.tag }}
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: hub-token
+        with:
+          client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
+          private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
+          owner: metaneutrons
+          repositories: release-hub
+          permission-actions: write
+      - name: Ask the release hub
+        env:
+          GH_TOKEN: ${{ steps.hub-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run publish-homebrew.yml --repo metaneutrons/release-hub --ref main \
+            -f project=cnlman -f tag="$TAG"
+          echo "::notice::https://github.com/metaneutrons/release-hub/actions/workflows/publish-homebrew.yml"
+      # The accepted request proves nothing; the public tap does.
+      - name: Wait until the tap carries exactly this formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --pattern cnlman.rb --output "$RUNNER_TEMP/formula.rb"
+          deadline=$(( SECONDS + 4800 ))
+          while (( SECONDS < deadline )); do
+            if gh api -H 'Accept: application/vnd.github.raw+json' \
+                "repos/metaneutrons/homebrew-tap/contents/Formula/cnlman.rb?ref=main" > "$RUNNER_TEMP/tap.rb" \
+                && cmp -s "$RUNNER_TEMP/tap.rb" "$RUNNER_TEMP/formula.rb"; then
+              echo "::notice::the tap carries exactly the attested formula of $TAG"
+              exit 0
+            fi
+            sleep 60
+          done
+          echo "::error::the tap does not carry $TAG after 80 minutes, see the run in metaneutrons/release-hub"
+          exit 1
